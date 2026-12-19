@@ -41,6 +41,10 @@ if H3_GENERATION_FPS <= 0:
 FRAME_RESCALE = 40.0 / H3_GENERATION_FPS
 VISUAL_COND_TIMESTEP = 0.999
 AUDIO_COND_TIMESTEP = 1.0
+# token count above which the DiTBlock MLP runs in two halves
+MLP_CHUNK_TOKENS = 8192
+
+
 def time_shift_sigma(sigma, from_shift, to_shift):
     # invert sigma = s*b/(1+(s-1)*b) to the base grid, re-apply the other shift
     base = sigma / (from_shift + sigma * (1.0 - from_shift))
