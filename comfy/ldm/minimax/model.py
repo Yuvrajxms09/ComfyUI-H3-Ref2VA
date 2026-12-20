@@ -328,7 +328,12 @@ class DiTBlock(nn.Module):
         h = _mod_scale_shift(self.norm1(x), shift_msa, scale_msa, mod_segments)
         x = _mod_gate(x, gate_msa, attention(h, rope_freqs=rope_freqs, transformer_options=transformer_options), mod_segments)
         h = _mod_scale_shift(self.norm2(x), shift_mlp, scale_mlp, mod_segments)
-        return _mod_gate(x, gate_mlp, self.mlp(h), mod_segments)
+        if h.shape[0] <= MLP_CHUNK_TOKENS:
+            return _mod_gate(x, gate_mlp, self.mlp(h), mod_segments)
+        # Keep the packed-sequence MLP peak bounded for long/high-resolution runs.
+        for hs in h.tensor_split(2):
+            hs.copy_(self.mlp(hs))
+        return _mod_gate(x, gate_mlp, h, mod_segments)
 
 
 class FinalLayer(nn.Module):
