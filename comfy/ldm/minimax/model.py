@@ -330,7 +330,6 @@ class DiTBlock(nn.Module):
         h = _mod_scale_shift(self.norm2(x), shift_mlp, scale_mlp, mod_segments)
         if h.shape[0] <= MLP_CHUNK_TOKENS:
             return _mod_gate(x, gate_mlp, self.mlp(h), mod_segments)
-        # Keep the packed-sequence MLP peak bounded for long/high-resolution runs.
         # halves the [tokens, 2 * ffn] fc1 buffer
         for hs in h.tensor_split(2):
             hs.copy_(self.mlp(hs))
@@ -826,6 +825,7 @@ class MiniMaxH3Model(nn.Module):
                 mod_segments.append((a, b, rows_to_mod_index(audio_rows_t, SEG_TAG[kind])))
             else:
                 mod_segments.append((a, b, row_base + SEG_TAG[kind]))
+
         # Attention patches use this metadata to restrict any experimental
         # audio/reference residual to rows H3 is actually allowed to denoise.
         # Keep the values, not only a boolean, for diagnostics and future
