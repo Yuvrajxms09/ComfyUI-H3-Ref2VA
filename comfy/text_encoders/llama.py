@@ -9,7 +9,7 @@ import comfy.utils
 import comfy_kitchen
 from comfy_kitchen.int8_decode import Int8DecodeCache
 
-from comfy.ldm.modules.attention import optimized_attention_for_device
+from comfy.ldm.modules.attention import attention_pytorch, optimized_attention_for_device
 import comfy.model_management
 import comfy.model_prefetch
 import comfy.ops
@@ -772,6 +772,7 @@ class Attention(nn.Module):
         optimized_attention=None,
         past_key_value: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         sliding_window: Optional[int] = None,
+        is_causal: bool = False,
     ):
         batch_size, seq_length, _ = hidden_states.shape
 
@@ -851,7 +852,16 @@ class Attention(nn.Module):
                 attention_mask = attention_mask[..., -sliding_window:] if attention_mask is not None else None
 
         gqa_kwargs = {"enable_gqa": True} if self.num_heads != self.num_kv_heads else {}
-        output = optimized_attention(xq, xk, xv, self.num_heads, mask=attention_mask, skip_reshape=True, **gqa_kwargs)
+        output = optimized_attention(
+            xq,
+            xk,
+            xv,
+            self.num_heads,
+            mask=attention_mask,
+            skip_reshape=True,
+            is_causal=is_causal,
+            **gqa_kwargs,
+        )
         return self.o_proj(output), present_key_value
 
 class MLP(nn.Module):
@@ -904,6 +914,7 @@ class TransformerBlock(nn.Module):
         freqs_cis: Optional[torch.Tensor] = None,
         optimized_attention=None,
         past_key_value: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        is_causal: bool = False,
     ):
         output = x
         # Self Attention
@@ -915,6 +926,7 @@ class TransformerBlock(nn.Module):
             freqs_cis=freqs_cis,
             optimized_attention=optimized_attention,
             past_key_value=past_key_value,
+            is_causal=is_causal,
         )
         x = residual + x
 
@@ -950,6 +962,7 @@ class TransformerBlockGemma2(nn.Module):
         freqs_cis: Optional[torch.Tensor] = None,
         optimized_attention=None,
         past_key_value: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        is_causal: bool = False,
     ):
         output = x
         sliding_window = None
@@ -977,6 +990,7 @@ class TransformerBlockGemma2(nn.Module):
             optimized_attention=optimized_attention,
             past_key_value=past_key_value,
             sliding_window=sliding_window,
+            is_causal=is_causal,
         )
 
         x = self.post_attention_layernorm(x)
@@ -1098,14 +1112,26 @@ class Llama2_(nn.Module):
             mask = mask.masked_fill(mask.to(torch.bool), torch.finfo(x.dtype).min / 4)
 
         spec_decode = fixed_kv and any(isinstance(kv, FixedKVState) for kv in past_key_values) and 2 <= seq_len <= SPEC_ROWS and past_len > 0 and attention_mask is None
-        if seq_len > 1 and not spec_decode:  # spec verify: the staircase decode bias is causal
-            causal_mask = torch.empty(past_len + seq_len, past_len + seq_len, dtype=x.dtype, device=x.device).fill_(torch.finfo(x.dtype).min / 4).triu_(1)
-            if mask is not None:
-                mask += causal_mask
-            else:
-                mask = causal_mask
-
-        optimized_attention = optimized_attention_for_device(x.device, mask=mask is not None, small_input=True)
+        # H3 prefill has no padding mask, so this is pure causal attention.
+        # Let SDPA apply causality inside its fused kernel instead of
+        # materializing an O(seq_len^2) dense mask for long reference videos.
+        is_causal = (
+            seq_len > 1
+            and not spec_decode
+            and mask is None
+            and past_len == 0
+            and self.config.transformer_type not in ("gemma2", "gemma3")
+        )
+        if is_causal:
+            optimized_attention = attention_pytorch
+        else:
+            if seq_len > 1 and not spec_decode:  # spec verify: the staircase decode bias is causal
+                causal_mask = torch.empty(past_len + seq_len, past_len + seq_len, dtype=x.dtype, device=x.device).fill_(torch.finfo(x.dtype).min / 4).triu_(1)
+                if mask is not None:
+                    mask += causal_mask
+                else:
+                    mask = causal_mask
+            optimized_attention = optimized_attention_for_device(x.device, mask=mask is not None, small_input=True)
 
         enable_graph = self.graph_dynamic_vbar_blocks and (fixed_kv_decode or spec_decode)
         if enable_graph:
@@ -1158,6 +1184,7 @@ class Llama2_(nn.Module):
                         freqs_cis=freqs_cis,
                         optimized_attention=optimized_attention,
                         past_key_value=past_kv,
+                        is_causal=is_causal,
                     )
                 if enable_graph:
                     x.copy_(output)
